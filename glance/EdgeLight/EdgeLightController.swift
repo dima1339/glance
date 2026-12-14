@@ -42,6 +42,7 @@ final class EdgeLightController {
     func show() {
         guard !isShown, let screen = NotchGeometry.preferredScreen() else { return }
         isShown = true
+        boostDisplayBrightness(on: screen)
 
         let window = windowIfNeeded()
         window.setFrame(screen.frame, display: false)
@@ -70,6 +71,7 @@ final class EdgeLightController {
     func hide() {
         guard isShown, let window else { return }
         isShown = false
+        restoreDisplayBrightness()
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = fadeDuration
             window.animator().alphaValue = 0
@@ -83,6 +85,26 @@ final class EdgeLightController {
                 window.orderOut(nil)
             }
         })
+    }
+
+    // MARK: - System brightness boost
+
+    private var savedBrightness: (display: CGDirectDisplayID, value: Float)?
+
+    /// Raises the panel's real brightness to the max for the duration of the scan; the previous level is restored in `hide()`.
+    private func boostDisplayBrightness(on screen: NSScreen) {
+        guard savedBrightness == nil,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let current = DisplayBrightness.get(id) else { return }
+        savedBrightness = (id, current)
+        DisplayBrightness.set(id, 1.0)
+        Self.log.info("brightness boosted \(current, privacy: .public) -> 1.0")
+    }
+
+    private func restoreDisplayBrightness() {
+        guard let saved = savedBrightness else { return }
+        savedBrightness = nil
+        DisplayBrightness.set(saved.display, saved.value)
     }
 
     private func windowIfNeeded() -> NSPanel {
@@ -133,6 +155,27 @@ final class EdgeLightController {
     }
 }
 
+/// Reads/sets the built-in display's brightness (0–1) through the private DisplayServices framework.
+enum DisplayBrightness {
+    private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private static let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+
+    static func get(_ id: CGDirectDisplayID) -> Float? {
+        guard let handle, let sym = dlsym(handle, "DisplayServicesGetBrightness") else { return nil }
+        var value: Float = 0
+        let fn = unsafeBitCast(sym, to: GetFn.self)
+        return fn(id, &value) == 0 ? value : nil
+    }
+
+    @discardableResult
+    static func set(_ id: CGDirectDisplayID, _ value: Float) -> Bool {
+        guard let handle, let sym = dlsym(handle, "DisplayServicesSetBrightness") else { return false }
+        return unsafeBitCast(sym, to: SetFn.self)(id, value) == 0
+    }
+}
+
 /// Decides, frame by frame within one scan cycle, whether it's dark enough to turn the edge light on.
 ///
 /// Latches on: once lit, the glow itself brightens the camera image, so re-measuring would just switch it straight back off
@@ -174,13 +217,15 @@ struct EdgeLightDecider {
 /// Draws the glow as a layer bitmap rather than SwiftUI
 private final class EdgeGlowView: NSView {
     /// Solid out to roughly `bandWidth - falloff`, then fades to nothing by `bandWidth + falloff` (points from the edge).
-    private let bandWidth: CGFloat = 75
-    private let falloff: CGFloat = 50
+    private let bandWidth: CGFloat = 170
+    private let falloff: CGFloat = 110
     /// Warm white (~4500K), in linear light. Straight white read as clinical next to a dark lock screen.
     private let warmth: (r: Float, g: Float, b: Float) = (1.0, 0.80, 0.60)
     /// Cap on how far past SDR white to go. Enough to light a face; the full headroom (up to 16x on XDR) is harsh up close
     /// and would also clip the fade into a hard edge once the panel runs out of brightness.
-    private let maxHeadroom: CGFloat = 4
+    private let maxHeadroom: CGFloat = 16
+    /// Minimum glow strength (0–1) everywhere, so the middle of the screen is lit too, not just the edges.
+    private let centerFill: Float = 0.45
     /// Points per bitmap pixel. The glow is a smooth gradient, so a coarse bitmap stretched to fill the screen looks identical.
     private let pointsPerPixel: CGFloat = 4
 
@@ -249,7 +294,7 @@ private final class EdgeGlowView: NSView {
                 let px = (CGFloat(x) + 0.5) * pointsPerPixel
                 let cx = coverage(min(px, size.width - px))
                 // Soft union of the two axes, so corners round off instead of meeting in a diagonal crease.
-                let alpha = 1 - (1 - cx) * (1 - cy)
+                let alpha = max(1 - (1 - cx) * (1 - cy), centerFill)
                 let i = (y * width + x) * 4
                 pixels[i] = warmth.r * gain * alpha
                 pixels[i + 1] = warmth.g * gain * alpha
